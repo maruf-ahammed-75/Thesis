@@ -1,0 +1,134 @@
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import joblib
+import matplotlib.pyplot as plt
+import warnings
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+# -----------------------------
+# Device
+# -----------------------------
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using device:", device)
+
+# -----------------------------
+# Config
+# -----------------------------
+SEQ_LENGTH = 1  # For your current dataset
+FEATURE_COLS = ["Open", "High", "Low", "Close", "Volume"]
+
+# -----------------------------
+# LSTM Model (same as training)
+# -----------------------------
+class SimpleTFT(nn.Module):
+    def __init__(self, input_size=5, hidden_size=32, output_size=5, num_lstm_layers=1, dropout=0.0):
+        super(SimpleTFT, self).__init__()
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers=num_lstm_layers,
+                            batch_first=True, dropout=dropout)
+        self.fc = nn.Linear(hidden_size, output_size)
+
+    def forward(self, x):
+        out, _ = self.lstm(x)
+        out = out[:, -1, :]
+        return self.fc(out)
+
+# -----------------------------
+# Load saved models and scalers
+# -----------------------------
+models = torch.load("tft_models.pth", map_location=device)  # Models per scrip
+scalers = joblib.load("tft_scalers.pkl")
+
+# -----------------------------
+# Load new dataset for prediction
+# -----------------------------
+df_new = pd.read_csv("./dataset/check.csv")
+df_new["Scrip"] = df_new["Scrip"].str.upper()
+df_new["Date"] = pd.to_datetime(df_new["Date"], format="%Y%m%d", errors="coerce")
+df_new = df_new.sort_values("Date")
+
+# Only predict for known scrips
+known_scrips = list(models.keys())
+df_new = df_new[df_new["Scrip"].isin(known_scrips)]
+
+if df_new.empty:
+    raise ValueError("No matching Scrips found in dataset!")
+
+# -----------------------------
+# Helper: inverse transform
+# -----------------------------
+def inverse_transform(value, scaler):
+    return scaler.inverse_transform(np.array(value).reshape(-1, 1))[0][0]
+
+# -----------------------------
+# Prediction loop
+# -----------------------------
+results = []
+
+for scrip in df_new["Scrip"].unique():
+    df_s = df_new[df_new["Scrip"] == scrip].sort_values("Date")
+    
+    df_features = df_s[FEATURE_COLS].copy()
+
+    # Scale features
+    scaled_data = np.hstack([scalers[f"{scrip}_{col}"].transform(df_features[[col]]) for col in FEATURE_COLS])
+
+    # Take last sequence (or pad if needed)
+    if len(scaled_data) < SEQ_LENGTH:
+        pad_count = SEQ_LENGTH - len(scaled_data)
+        pad_data = np.repeat(scaled_data[0:1], pad_count, axis=0)
+        window = np.vstack([pad_data, scaled_data])
+    else:
+        window = scaled_data[-SEQ_LENGTH:]
+        
+    window_tensor = torch.tensor(window, dtype=torch.float32).unsqueeze(0).to(device)
+
+    # Load model
+    model = models[scrip].to(device)
+    model.eval()
+    
+    # Predict
+    with torch.no_grad():
+        pred_scaled = model(window_tensor).cpu().numpy()[0]
+
+    # Inverse scale Close price
+    pred_close = inverse_transform(pred_scaled[FEATURE_COLS.index("Close")], scalers[f"{scrip}_Close"])
+    last_close = df_s["Close"].values[-1]
+
+    ape = abs(pred_close - last_close) / last_close * 100
+
+    results.append({
+        "Scrip": scrip,
+        "Last_Close": last_close,
+        "Predicted_Close": pred_close,
+        "APE": ape
+    })
+
+# -----------------------------
+# Prediction DataFrame & Accuracy
+# -----------------------------
+pred_df = pd.DataFrame(results)
+
+if pred_df.empty:
+    print("No predictions were made. Check your dataset and scrip names.")
+else:
+    accuracy = 100 - pred_df["APE"].mean()
+    print(pred_df)
+    print(f"\nMAPE: {pred_df['APE'].mean():.2f}%")
+    print(f"Prediction Accuracy: {accuracy:.2f}%\n")
+
+    # -----------------------------
+    # Plot predictions
+    # -----------------------------
+    plt.figure(figsize=(12,6))
+    plt.plot(pred_df["Scrip"], pred_df["Last_Close"], label="Last Close", marker='o')
+    plt.plot(pred_df["Scrip"], pred_df["Predicted_Close"], label="Predicted Close", marker='x')
+    plt.xticks(rotation=90)
+    plt.xlabel("Scrip")
+    plt.ylabel("Price")
+    plt.title(f"Stock Close Price Prediction (Accuracy: {accuracy:.2f}%)")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()

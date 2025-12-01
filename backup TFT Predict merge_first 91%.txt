@@ -1,0 +1,205 @@
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import joblib
+import matplotlib.pyplot as plt
+import random
+from lime.lime_tabular import LimeTabularExplainer
+import warnings
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+# -----------------------------
+# Device
+# -----------------------------
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using device:", device)
+
+# -----------------------------
+# Config
+# -----------------------------
+SEQ_LENGTH = 10  # must match training seq_len
+FEATURE_COLS = ["Open", "High", "Low", "Close", "Volume"]
+
+# -----------------------------
+# LSTM / TFT Model
+# -----------------------------
+class SimpleTFT(nn.Module):
+    def __init__(self, input_size=5, hidden_size=32, output_size=5, num_lstm_layers=1, dropout=0.0):
+        super(SimpleTFT, self).__init__()
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers=num_lstm_layers,
+                            batch_first=True, dropout=dropout)
+        self.fc = nn.Linear(hidden_size, output_size)
+
+    def forward(self, x):
+        out, _ = self.lstm(x)
+        out = out[:, -1, :]
+        return self.fc(out)
+
+# -----------------------------
+# Load models & scalers
+# -----------------------------
+models = torch.load("tft_models.pth", map_location=device)
+scalers = joblib.load("tft_scalers.pkl")
+
+# -----------------------------
+# Load new dataset
+# -----------------------------
+df_new = pd.read_csv("./dataset/merge_second.csv")
+df_new["Scrip"] = df_new["Scrip"].str.upper()
+df_new["Date"] = pd.to_datetime(df_new["Date"], format="%Y%m%d", errors="coerce")
+df_new = df_new.sort_values("Date")
+
+known_scrips = list(models.keys())
+df_new = df_new[df_new["Scrip"].isin(known_scrips)]
+if df_new.empty:
+    raise ValueError("No matching Scrips found in dataset!")
+
+# -----------------------------
+# Helper: inverse transform
+# -----------------------------
+def inverse_transform(value, scaler):
+    return scaler.inverse_transform(np.array(value).reshape(-1, 1))[0][0]
+
+# -----------------------------
+# Prediction loop
+# -----------------------------
+results = []
+scaled_windows = {}
+feature_data_raw = {}
+
+for scrip in df_new["Scrip"].unique():
+    df_s = df_new[df_new["Scrip"] == scrip].sort_values("Date")
+    df_features = df_s[FEATURE_COLS].copy()
+
+    # Scale features using saved scalers
+    scaled_data = np.hstack([scalers[f"{scrip}_{col}"].transform(df_features[[col]]) for col in FEATURE_COLS])
+
+    # Prepare sequence window
+    if len(scaled_data) < SEQ_LENGTH:
+        pad_count = SEQ_LENGTH - len(scaled_data)
+        pad_data = np.repeat(scaled_data[0:1], pad_count, axis=0)
+        window = np.vstack([pad_data, scaled_data])
+    else:
+        window = scaled_data[-SEQ_LENGTH:]
+
+    window_tensor = torch.tensor(window, dtype=torch.float32).unsqueeze(0).to(device)
+
+    # Predict
+    model = models[scrip].to(device)
+    model.eval()
+    with torch.no_grad():
+        pred_scaled = model(window_tensor).cpu().numpy()[0]
+
+    pred_close = inverse_transform(pred_scaled[FEATURE_COLS.index("Close")], scalers[f"{scrip}_Close"])
+    last_close = df_s["Close"].values[-1]
+    ape = abs(pred_close - last_close) / last_close * 100
+
+    results.append({
+        "Scrip": scrip,
+        "Last_Close": last_close,
+        "Predicted_Close": pred_close,
+        "APE": ape
+    })
+
+    # Store for LIME (last timestep only)
+    scaled_windows[scrip] = window[-1]
+    feature_data_raw[scrip] = df_features.iloc[-1].to_numpy()
+
+# -----------------------------
+# Results & Accuracy
+# -----------------------------
+pred_df = pd.DataFrame(results)
+accuracy = 100 - pred_df["APE"].mean()
+
+print(pred_df)
+print(f"\nMAPE: {pred_df['APE'].mean():.2f}%")
+print(f"Prediction Accuracy: {accuracy:.2f}%\n")
+
+# -----------------------------
+# Select random scrip for LIME
+# -----------------------------
+random_scrip = random.choice(pred_df["Scrip"].tolist())
+print(f"\nRunning LIME Explanation for: {random_scrip}\n")
+
+sample_scaled = scaled_windows[random_scrip]
+
+# -----------------------------
+# LIME Explainer (Option 1: last timestep)
+# -----------------------------
+training_data = np.array([window for window in scaled_windows.values()])
+
+explainer = LimeTabularExplainer(
+    training_data=training_data,
+    feature_names=FEATURE_COLS,
+    mode="regression"
+)
+
+def predict_fn(x):
+    # x shape: (samples, num_features)
+    x_seq = np.repeat(x[:, np.newaxis, :], SEQ_LENGTH, axis=1)  # expand to full seq
+    x_tensor = torch.tensor(x_seq, dtype=torch.float32).to(device)
+    with torch.no_grad():
+        preds = models[random_scrip](x_tensor).cpu().numpy()
+    return preds[:, FEATURE_COLS.index("Close")]
+
+lime_exp = explainer.explain_instance(
+    sample_scaled,
+    predict_fn
+)
+
+print("LIME Explanation Output:")
+print(lime_exp.as_list())
+
+# -----------------------------
+# Investment Safety Evaluation
+# -----------------------------
+def evaluate_investment(pred_close, last_close, lime_explanation):
+    change_pct = (pred_close - last_close) / last_close * 100
+    avg_effect = np.mean([abs(v) for _, v in lime_explanation])
+
+    if change_pct > 1.5 and avg_effect < 0.02:
+        return "SAFE", f"Predicted increase of {change_pct:.2f}% with low feature volatility."
+    elif -1.5 <= change_pct <= 1.5:
+        return "MODERATE", f"Price change small ({change_pct:.2f}%). Market uncertain."
+    else:
+        return "RISKY", f"Predicted drop of {change_pct:.2f}%. Influenced heavily by features."
+
+pred_row = pred_df[pred_df["Scrip"] == random_scrip].iloc[0]
+safety, reason = evaluate_investment(
+    pred_row["Predicted_Close"], pred_row["Last_Close"], lime_exp.as_list()
+)
+
+print(f"\nInvestment Rating for {random_scrip}: {safety}")
+print("Reason:", reason)
+
+# -----------------------------
+# Plot all predictions
+# -----------------------------
+plt.figure(figsize=(12,6))
+plt.plot(pred_df["Scrip"], pred_df["Last_Close"], label="Last Close", marker='o')
+plt.plot(pred_df["Scrip"], pred_df["Predicted_Close"], label="Predicted Close", marker='x')
+plt.xticks(rotation=90)
+plt.xlabel("Scrip")
+plt.ylabel("Price")
+plt.title(f"Stock Close Price Prediction (Accuracy: {accuracy:.2f}%)")
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# -----------------------------
+# Plot LIME Feature Contributions
+# -----------------------------
+lime_list = lime_exp.as_list()
+features = [f for f, w in lime_list]
+weights = [w for f, w in lime_list]
+
+plt.figure(figsize=(10,5))
+colors = ['green' if w>0 else 'red' for w in weights]
+plt.barh(features, weights, color=colors)
+plt.xlabel("Contribution to Predicted Close Price")
+plt.title(f"LIME Feature Contributions for {random_scrip}")
+plt.gca().invert_yaxis()
+plt.tight_layout()
+plt.show()
